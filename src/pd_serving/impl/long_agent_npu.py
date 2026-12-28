@@ -45,14 +45,13 @@ class PState:
 class AscendDeviceOps:
     """No calls to NeuBox here; require a validated allocated logical mapping."""
 
-    def __init__(self, model_path, *, devices, trace, verification_only=False, inject_delay=False):
+    def __init__(self, model_path, *, devices, trace, verification_only=False, audit_layer=False):
         half = 1 if verification_only else 4
         if (len(devices) != half*2 or len(set(devices)) != half*2
                 or any(type(d) is not int or d < 0 for d in devices)):
             raise ValueError("four distinct P and four distinct D logical devices required")
         self.trace = trace
-        self.inject_delay = inject_delay
-        self.audit_layer = inject_delay
+        self.audit_layer = audit_layer
         self.g = Geometry.load(model_path)
         self.p = [QwenKernels(self.g, model_path, i) for i in devices[:half]]
         self.d = [QwenKernels(self.g, model_path, i) for i in devices[half:]]
@@ -159,13 +158,6 @@ class AscendDeviceOps:
         if not h or layers & ticket.inbound or ticket.slot.version != member.execution.previous_version:
             raise RuntimeError("repeated/missing history or stale D version")
         ticket.inbound.update(layers)
-        if self.inject_delay:
-            self.inject_delay = False
-            self.trace(dict(event="history_delay_start", P=forward.replica, forward_id=forward.forward_id,
-                            request_id=rid, at_ns=monotonic_ns()))
-            await asyncio.sleep(0.5)
-            self.trace(dict(event="history_delay_end", P=forward.replica, forward_id=forward.forward_id,
-                            request_id=rid, at_ns=monotonic_ns()))
         values = tuple(decoder.view(i, ticket.slot, 0, h) for i in range(segment.start, segment.end))
         result = await self.copy_group(decoder.model, dst, values)
         size = sum(x.key.numel()*x.key.element_size()+x.value.numel()*x.value.element_size() for x in result)

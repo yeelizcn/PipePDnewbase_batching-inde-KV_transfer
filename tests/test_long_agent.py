@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from pd_serving.input.long_agent import Turn, Workload
 from pd_serving.runtime.long_agent import Done, Round, Token, history_used, replay
@@ -203,6 +205,42 @@ class LongAgentTests(unittest.IsolatedAsyncioTestCase):
             scheduler.finish(f)
         with self.assertRaises(RuntimeError):
             scheduler.finish(dispatch[0])
+
+    async def test_smoke_does_not_request_an_independent_history_probe(self):
+        from pd_serving.runtime.long_agent_stage import measured
+        self.assertEqual(VERSION_MODE, Mode.BATCHED)
+        with patch("pd_serving.impl.long_agent_npu.AscendDeviceOps", autospec=True,
+                   side_effect=RuntimeError("constructor reached")) as ctor:
+            with self.assertRaisesRegex(RuntimeError, "constructor reached"):
+                await measured(SimpleNamespace(phase="smoke", model="fixture"), None, None, None)
+        self.assertNotIn("inject_delay", ctor.call_args.kwargs)
+        self.assertTrue(ctor.call_args.kwargs["audit_layer"])
+
+    async def test_delayed_member_holds_the_variable_length_batch_together(self):
+        scheduler = PrefillScheduler(CFG, replicas=2)
+        for i in range(3):
+            scheduler.submit(scope(turn(f"mixed{i}", 1, [2]*(32+i), h=16), h=16), 0)
+        batch, = scheduler.dispatch(0)
+        ids = tuple(m.request.request_id for m in batch.members)
+        self.assertEqual(len({m.request.new_tokens for m in batch.members}), 3)
+        ops = FakeOps()
+        ops.late = ids[1]
+        await ops.reserve(batch)
+        work = asyncio.create_task(prefill_layers(batch, ops))
+        try:
+            async with asyncio.timeout(2):
+                while not all(("requested", rid, 0) in ops.log for rid in ids):
+                    await asyncio.sleep(0)
+            self.assertFalse(work.done())
+            self.assertFalse(any(e[0] in {"layer", "send"} for e in ops.log))
+        finally:
+            ops.block.set()
+            first = await asyncio.wait_for(work, 2)
+        self.assertEqual(len(first), len(ids))
+        self.assertEqual([r for r in ops.log if r[0] == "layer"],
+                         [("layer", batch.forward_id, layer, ids) for layer in range(2)])
+        self.assertEqual({r[1] for r in ops.log if r[0] == "send"}, set(ids))
+        scheduler.finish(batch)
 
     async def test_continuous_d_replaces_finished_member_without_draining_long_one(self):
         ops = FakeOps()
