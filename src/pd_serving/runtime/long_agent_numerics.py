@@ -117,32 +117,41 @@ async def split_probe(model, *, report):
             return int(p.greedy(x[-1:]).cpu()[0])
         return await device.blocking(p.device, stream, full)
 
-    async def run(t, h, retain):
-        rd = Round(t, 0, t.turn_index - 1 if t.turn_index else None, h, retain)
-        sched.submit(rd, monotonic())
+    async def run(*specs):
+        for t, h, retain in specs:
+            rd = Round(t, 0, t.turn_index - 1 if t.turn_index else None, h, retain)
+            sched.submit(rd, monotonic())
         f, = sched.dispatch(monotonic())
-        if f.replica != 0:
-            raise RuntimeError("G1 must use one source and one destination only")
+        if f.replica != 0 or len(f.members) != len(specs):
+            raise RuntimeError("G1 must use one packed forward and one destination")
         try:
             await device.reserve(f)
-            first, = await prefill_layers(f, device)
-            (slot, out, inbound), = await device.destination(f)
+            await prefill_layers(f, device)
         finally:
             sched.finish(f)
-        events = []
+        streams = {m.request.request_id: [] for m in f.members}
+
         def emit(rid, event):
-            if rid != t.request_id:
-                raise RuntimeError("G1 wrong terminal or token request")
-            events.append(event)
-        await d.admit(Arrived(rd, slot, first, 0, f.forward_id, out, inbound), emit)
+            streams[rid].append(event)
+
+        for member in f.members:
+            slot, out, inbound = await device.destination(member)
+            sched.finish_output(member)
+            await d.admit(Arrived(member.execution, slot, 0, f.forward_id, out, inbound), emit)
         while d.live:
             await d.step(emit)
+        for t, h, _ in specs:
+            await compare(t, h, streams[t.request_id])
+
+    async def compare(t, h, events):
         done = events.pop()
         if (not isinstance(done, Done) or len(events) != t.budget
                 or done.p_to_d_bytes != (len(t.token_ids)-h)*g.kv_bytes_per_token
                 or done.d_to_p_bytes != h*g.kv_bytes_per_token):
             raise RuntimeError("G1 incomplete token stream or wrong KV transfer")
-        actual = [event.token_id for event in events if isinstance(event, Token)]
+        if any(not isinstance(event, Token) or event.ordinal != i for i, event in enumerate(events)):
+            raise RuntimeError("G1 missing or reordered output token")
+        actual = [event.token_id for event in events]
         expected = []
         for token in actual:
             gold = await oracle((*t.token_ids, *expected))
@@ -150,19 +159,25 @@ async def split_probe(model, *, report):
             if gold != token:
                 raise RuntimeError(f"G1 greedy mismatch for length {len(t.token_ids)}")
         report({"event": "g1_split_equal", "length": len(t.token_ids), "h_used": h,
-                "tokens_compared": len(expected), "p_to_d_bytes": out, "d_to_p_bytes": inbound})
+                "tokens_compared": len(expected), "p_to_d_bytes": done.p_to_d_bytes,
+                "d_to_p_bytes": done.d_to_p_bytes})
 
     def call(i, j, n, *, budget=2, h=0):
         sid = f"probe-{i}"
         return Turn(f"{sid}-{j}", "synthetic", sid, sid, j, f"{sid}-{j-1}" if j else None,
-                    "reprefill" if h else "prefill", tuple(100 + k % 101 for k in range(n)), h, budget)
+                    "reprefill" if h else "prefill", tuple(100 + (k + (7*i if i >= 6 else 0)) % 101 for k in range(n)), h, budget)
 
     try:
         for i, size in enumerate((15, 16, 17, 127, 8190)):
-            await run(call(i, 0, size), 0, False)
-        await run(call(5, 0, 19), 0, True)
-        await run(call(5, 1, 103, h=16), 16, False)
-        p = [r for r in trace if r["event"] == "p_forward" and sum(r["new_tokens"]) >= 100]
+            await run((call(i, 0, size), 0, False))
+        await run((call(5, 0, 19), 0, True))
+        await run((call(5, 1, 103, h=16), 16, False))
+        # Unequal prompt tails, history lengths, output budgets and SJF order.
+        # Both the packed P and paged D paths are checked against solo replay.
+        await run((call(6, 0, 19, budget=1), 0, True), (call(7, 0, 35), 0, True))
+        await run((call(6, 1, 103, h=16), 16, False), (call(7, 1, 53, h=32), 32, False))
+        p = [r for r in trace if r["event"] == "p_forward"
+             and len(r["members"]) == 1 and sum(r["new_tokens"]) >= 100]
         migration = [r for r in trace if r["event"] == "group_ready_on_destination"
                      and r["payload_bytes"] >= 1048576 and r["ready_ns"] > r["started_ns"]]
         if not p or not migration:
